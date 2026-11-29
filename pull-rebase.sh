@@ -7,6 +7,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Fail fast on SSH prompts (e.g. locked key passphrase) instead of blocking unattended runs
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes"
+
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 RED='\033[0;31m'
@@ -39,6 +42,26 @@ age_text_from_epoch() {
     else
         printf '%s\n' "age unknown"
     fi
+}
+
+# ── Helper: fetch origin/main without blocking on SSH prompts ─────────────────
+# Sets fetch_ssh_auth_error (true/false) in caller's scope on failure.
+is_ssh_auth_error() {
+    local err="$1"
+    [[ "$err" == *"Permission denied (publickey"* || "$err" == *"Host key verification failed"* ]]
+}
+
+fetch_origin_main() {
+    local d="$1"
+    fetch_ssh_auth_error=false
+    local err=""
+    if err="$(git -C "$d" fetch --quiet origin main 2>&1)"; then
+        return 0
+    fi
+    if is_ssh_auth_error "$err"; then
+        fetch_ssh_auth_error=true
+    fi
+    return 1
 }
 
 # ── Discover repos (sorted) ────────────────────────────────────────────────────
@@ -331,6 +354,8 @@ for dir in "${all_dirs[@]}"; do
     started_on_main=false
     pr_history_base=""
     fetched_main_ref=""
+    fetch_attempted=false
+    fetch_ssh_auth_error=false
     main_before_pull=""
 
     branch="$(git -C "$dir" symbolic-ref --short HEAD 2>/dev/null || true)"
@@ -375,11 +400,14 @@ for dir in "${all_dirs[@]}"; do
         unpushed=""
         branch_merged_to_main=false
         merged_pr=""
-        if git -C "$dir" fetch --quiet origin main 2>/dev/null; then
+        fetch_attempted=true
+        if fetch_origin_main "$dir"; then
             fetched_main_ref="FETCH_HEAD"
             if git -C "$dir" merge-base --is-ancestor HEAD FETCH_HEAD 2>/dev/null; then
                 branch_merged_to_main=true
             fi
+        elif $fetch_ssh_auth_error; then
+            warn "  SSH key not available in ssh-agent — skipping fetch"
         fi
 
         remote_branch="$(git -C "$dir" for-each-ref --format='%(upstream:short)' \
@@ -437,11 +465,19 @@ for dir in "${all_dirs[@]}"; do
     fi
 
     if [[ -z "$fetched_main_ref" ]]; then
-        git -C "$dir" fetch --quiet origin main 2>/dev/null || {
-            warn "fetch failed — skipping pull"
-            record "!" "main — fetch failed"
+        if ! $fetch_attempted && fetch_origin_main "$dir"; then
+            fetched_main_ref="FETCH_HEAD"
+        fi
+        if [[ -z "$fetched_main_ref" ]]; then
+            if $fetch_ssh_auth_error; then
+                warn "SSH key not available in ssh-agent — skipping fetch"
+                record "!" "main — SSH key not available in ssh-agent"
+            else
+                warn "fetch failed — skipping pull"
+                record "!" "main — fetch failed"
+            fi
             continue
-        }
+        fi
     fi
 
     main_before_pull="$(git -C "$dir" rev-parse --verify HEAD 2>/dev/null || true)"

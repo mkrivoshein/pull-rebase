@@ -90,6 +90,7 @@ The script is intentionally conservative:
 - it does not delete branches
 - it does not stash changes
 - it does not discard local work
+- it disables interactive SSH prompts (`BatchMode=yes`) so it never blocks on a passphrase prompt
 
 Repositories are skipped or left as-is when the script cannot safely continue.
 
